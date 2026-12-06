@@ -42,7 +42,6 @@ HOME = "CDG"
 AIRPORTS_URL = "https://davidmegginson.github.io/ourairports-data/airports.csv"
 AIRPORTS_FILE = "airports.json"
 
-
 def load_airports():
     """Charge tous les aéroports (code IATA -> (lat, lon))."""
     if os.path.exists(AIRPORTS_FILE):
@@ -70,7 +69,6 @@ def load_airports():
     print(f"{len(airports)} aéroports chargés")
     return airports
 
-
 try:
     AIRPORTS = load_airports()
 except Exception as e:
@@ -90,7 +88,6 @@ FLIGHT_REGEX = re.compile(r"\b([A-Z]{2}|[A-Z]\d|\d[A-Z])\s?(\d{1,4})\b")
 
 app = Flask(__name__)
 
-
 # ---------- Telegram ----------
 def send_telegram(text):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
@@ -108,12 +105,10 @@ def send_telegram(text):
         print("Erreur Telegram :", e)
         return False
 
-
 # ---------- Google Agenda ----------
 _cal_lock = threading.Lock()
 _cal_service = None
 _cal_creds = None
-
 
 def _load_creds():
     if GOOGLE_TOKEN_JSON:  # mode serveur (Render)
@@ -127,7 +122,6 @@ def _load_creds():
     if os.path.exists("token.json"):
         return Credentials.from_authorized_user_file("token.json", SCOPES)
     return None
-
 
 def get_calendar_service():
     """Crée le service une seule fois (thread-safe) et rafraîchit le token si besoin."""
@@ -155,7 +149,6 @@ def get_calendar_service():
         if _cal_service is None:
             _cal_service = build("calendar", "v3", credentials=_cal_creds, cache_discovery=False)
         return _cal_service
-
 
 def parse_aims(description, event_start):
     """Extrait les étapes de vol du format AIMS eCrew. Retourne une liste de dicts."""
@@ -196,7 +189,6 @@ def parse_aims(description, event_start):
             "tail": tail, "actype": actype,
         })
     return legs
-
 
 def extract_flights(days_back=3, days_ahead=3):
     """Retourne la liste des vols trouvés dans l'agenda."""
@@ -269,7 +261,6 @@ def extract_flights(days_back=3, days_ahead=3):
     flights.sort(key=lambda f: f["dep_utc"] or "")
     return flights
 
-
 # ---------- ADS-B ----------
 def _parse_ac(a):
     if not a or a.get("lat") is None:
@@ -283,7 +274,6 @@ def _parse_ac(a):
         "heading": a.get("track"),
         "updated": int(time.time()),
     }
-
 
 def get_position(callsign=None, tail=None):
     """Cherche d'abord par immatriculation, puis par callsign (adsb.lol, gratuit)."""
@@ -304,7 +294,6 @@ def get_position(callsign=None, tail=None):
             continue
     return None
 
-
 def flight_phase(f):
     """à venir / en cours / terminé selon les heures prévues."""
     now = datetime.now(timezone.utc)
@@ -319,7 +308,6 @@ def flight_phase(f):
         return "terminé"
     return "en cours"
 
-
 def ground_location(flights):
     """Dernier vol terminé -> son arrivée, sinon CDG."""
     last_arrival = HOME
@@ -331,7 +319,6 @@ def ground_location(flights):
     if not known:
         coords = AIRPORTS[HOME]
     return last_arrival, coords, known
-
 
 def compute_status():
     """Calcule l'état courant (utilisé par l'API web ET le thread de notifications)."""
@@ -367,12 +354,10 @@ def compute_status():
         }
     return {"where": where, "flights": result}, live_flight
 
-
 # ---------- Notifications (thread d'arrière-plan) ----------
 STATE_FILE = "state.json"
 _state_lock = threading.Lock()
 _watcher_started = False
-
 
 def load_state():
     try:
@@ -381,14 +366,12 @@ def load_state():
     except (OSError, ValueError):
         return {}
 
-
 def save_state(state):
     try:
         with open(STATE_FILE, "w", encoding="utf-8") as f:
             json.dump(state, f)
     except OSError:
         pass
-
 
 def paris_time(iso):
     try:
@@ -397,7 +380,6 @@ def paris_time(iso):
         return d.astimezone(ZoneInfo("Europe/Paris")).strftime("%H:%M")
     except Exception:
         return "?"
-
 
 def watcher_loop():
     """Détecte décollage / atterrissage et envoie un message Telegram."""
@@ -452,14 +434,12 @@ def watcher_loop():
             print("Erreur surveillance :", e)
         time.sleep(CHECK_INTERVAL)
 
-
 def start_watcher():
     global _watcher_started
     if _watcher_started or not ENABLE_WATCHER:
         return
     _watcher_started = True
     threading.Thread(target=watcher_loop, daemon=True).start()
-
 
 # ---------- Routes ----------
 @app.route("/api/flights")
@@ -471,17 +451,30 @@ def api_flights():
         print("Erreur /api/flights :", e)
         return jsonify({"error": str(e)}), 500
 
-
 @app.route("/health")
 def health():
     return "ok", 200
 
-
 @app.route("/test-notif")
 def test_notif():
-    ok = send_telegram("✅ Test : les notifications fonctionnent.")
-    return ("envoyé" if ok else "échec (voir logs)"), 200
-
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        manquant = []
+        if not TELEGRAM_TOKEN:
+            manquant.append("TELEGRAM_TOKEN")
+        if not TELEGRAM_CHAT_ID:
+            manquant.append("TELEGRAM_CHAT_ID")
+        return "❌ Variable(s) absente(s) dans Render : " + ", ".join(manquant), 200
+    try:
+        r = requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
+            json={"chat_id": TELEGRAM_CHAT_ID, "text": "✅ Test : les notifications fonctionnent."},
+            timeout=15,
+        )
+        if r.ok:
+            return "✅ Message envoyé sur Telegram", 200
+        return f"❌ Telegram a refusé ({r.status_code}) : {r.text}", 200
+    except requests.RequestException as e:
+        return f"❌ Erreur réseau : {e}", 200
 
 PAGE = """
 <!doctype html>
@@ -542,11 +535,9 @@ refresh(); setInterval(refresh, 30000);
 </script></body></html>
 """
 
-
 @app.route("/")
 def index():
     return render_template_string(PAGE)
-
 
 # Démarre la surveillance dès que l'app est chargée (local ET gunicorn sur Render)
 start_watcher()

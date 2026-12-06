@@ -7,6 +7,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
+import _strptime  # noqa: F401  (évite la race condition de strptime entre threads)
 import requests
 from flask import Flask, jsonify, render_template_string
 from google.auth.transport.requests import Request
@@ -14,12 +15,15 @@ from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 
+# Pré-charge _strptime AVANT de lancer le moindre thread
+datetime.strptime("2000-01-01", "%Y-%m-%d")
+
 SCOPES = ["https://www.googleapis.com/auth/calendar.readonly"]
 
 # ---------- Config via variables d'environnement ----------
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
-GOOGLE_TOKEN_JSON = os.environ.get("GOOGLE_TOKEN_JSON", "")  # contenu de token.json
+GOOGLE_TOKEN_JSON = os.environ.get("GOOGLE_TOKEN_JSON", "").strip()  # contenu de token.json
 CHECK_INTERVAL = int(os.environ.get("CHECK_INTERVAL", "60"))  # secondes
 ENABLE_WATCHER = os.environ.get("ENABLE_WATCHER", "1") == "1"
 
@@ -106,26 +110,51 @@ def send_telegram(text):
 
 
 # ---------- Google Agenda ----------
-def get_calendar_service():
-    creds = None
-    if GOOGLE_TOKEN_JSON:  # mode serveur (Render)
-        creds = Credentials.from_authorized_user_info(json.loads(GOOGLE_TOKEN_JSON), SCOPES)
-    elif os.path.exists("token.json"):
-        creds = Credentials.from_authorized_user_file("token.json", SCOPES)
+_cal_lock = threading.Lock()
+_cal_service = None
+_cal_creds = None
 
-    if not creds or not creds.valid:
-        if creds and creds.expired and creds.refresh_token:
-            creds.refresh(Request())
-            if not GOOGLE_TOKEN_JSON:
+
+def _load_creds():
+    if GOOGLE_TOKEN_JSON:  # mode serveur (Render)
+        try:
+            info = json.loads(GOOGLE_TOKEN_JSON)
+        except ValueError as e:
+            raise RuntimeError(
+                "GOOGLE_TOKEN_JSON n'est pas un JSON valide (colle tout le contenu de token.json)"
+            ) from e
+        return Credentials.from_authorized_user_info(info, SCOPES)
+    if os.path.exists("token.json"):
+        return Credentials.from_authorized_user_file("token.json", SCOPES)
+    return None
+
+
+def get_calendar_service():
+    """Crée le service une seule fois (thread-safe) et rafraîchit le token si besoin."""
+    global _cal_service, _cal_creds
+    with _cal_lock:
+        if _cal_creds is None:
+            _cal_creds = _load_creds()
+
+        creds = _cal_creds
+        if not creds or not creds.valid:
+            if creds and creds.refresh_token:
+                creds.refresh(Request())
+                if not GOOGLE_TOKEN_JSON:
+                    with open("token.json", "w") as f:
+                        f.write(creds.to_json())
+            else:
+                # uniquement en local (ouvre un navigateur)
+                flow = InstalledAppFlow.from_client_secrets_file("credentials.json", SCOPES)
+                creds = flow.run_local_server(port=0)
                 with open("token.json", "w") as f:
                     f.write(creds.to_json())
-        else:
-            # uniquement en local (ouvre un navigateur)
-            flow = InstalledAppFlow.from_client_secrets_file("credentials.json", SCOPES)
-            creds = flow.run_local_server(port=0)
-            with open("token.json", "w") as f:
-                f.write(creds.to_json())
-    return build("calendar", "v3", credentials=creds, cache_discovery=False)
+                _cal_creds = creds
+            _cal_service = None  # force la reconstruction avec les nouveaux credentials
+
+        if _cal_service is None:
+            _cal_service = build("calendar", "v3", credentials=_cal_creds, cache_discovery=False)
+        return _cal_service
 
 
 def parse_aims(description, event_start):
@@ -373,6 +402,7 @@ def paris_time(iso):
 def watcher_loop():
     """Détecte décollage / atterrissage et envoie un message Telegram."""
     print("Surveillance démarrée (intervalle : %ss)" % CHECK_INTERVAL)
+    time.sleep(3)  # laisse gunicorn finir de démarrer
     state = load_state()
     first_run = True
     missing = 0  # nombre de cycles consécutifs sans signal
@@ -434,8 +464,12 @@ def start_watcher():
 # ---------- Routes ----------
 @app.route("/api/flights")
 def api_flights():
-    data, _ = compute_status()
-    return jsonify(data)
+    try:
+        data, _ = compute_status()
+        return jsonify(data)
+    except Exception as e:
+        print("Erreur /api/flights :", e)
+        return jsonify({"error": str(e)}), 500
 
 
 @app.route("/health")
@@ -473,9 +507,14 @@ L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{attribution:'�
 let marker = null;
 const fmt = d => d ? new Date(d).toLocaleString('fr-FR',{timeZone:TZ,weekday:'short',day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}) : '?';
 async function refresh(){
-  const res = await (await fetch('/api/flights')).json();
-  const w = res.where, data = res.flights;
   const now = document.getElementById('now');
+  let res;
+  try {
+    const r = await fetch('/api/flights');
+    res = await r.json();
+    if(res.error){ now.innerHTML = '⚠️ Erreur serveur : ' + res.error; return; }
+  } catch(e){ now.innerHTML = '⚠️ Impossible de joindre le serveur'; return; }
+  const w = res.where, data = res.flights;
   if(marker) map.removeLayer(marker);
 
   if(w.mode === 'air'){
